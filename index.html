@@ -311,10 +311,19 @@ body {
 		return heapNow() > 0 ? 'running' : 'engine booting';
 	}
 
+	// `hidden` is the difference between the two ways a tab goes away: a game
+	// that dies while you are looking at it was killed for memory, and one that
+	// dies while the page is hidden was evicted by iOS for being in the
+	// background — the same symptom, entirely different fix.
+	let hiddenAt = 0;
+	let hiddenFor = 0;
+	let markAway = 0;
+
 	function saveMark(clean) {
 		try {
 			localStorage.setItem(KEY, JSON.stringify({
 				phase: phaseNow(), peak: peak, secs: tick, clean: !!clean,
+				hidden: hiddenAt > 0, away: markAway || hiddenFor,
 			}));
 		} catch (e) {
 			// private mode, or no storage: the readout just does not persist
@@ -330,6 +339,14 @@ body {
 	});
 	window.addEventListener('visibilitychange', function () {
 		if (document.visibilityState === 'hidden') {
+			hiddenAt = Date.now();
+			hiddenFor = (hiddenFor || 0) + 1;
+			saveMark(false);
+		} else {
+			if (hiddenAt > 0) {
+				markAway = Math.round((Date.now() - hiddenAt) / 1000);
+			}
+			hiddenAt = 0;
 			saveMark(false);
 		}
 	});
@@ -365,7 +382,8 @@ body {
 			+ '\nt+' + tick + 's  err ' + st.errors
 			+ (st.last ? '\n' + st.last : '')
 			+ (prev ? '\nprev ' + prev.phase + ' ' + mib((prev.peak || 0))
-				+ ' MiB t+' + (prev.secs || 0) + (prev.clean ? ' ok' : ' DIED') : '');
+				+ ' MiB t+' + (prev.secs || 0) + (prev.clean ? ' ok' : ' DIED')
+				+ (prev.hidden ? ' (hidden, ' + (prev.away || 0) + 'x)' : ' while watching') : '');
 		hud.classList.toggle('bad', st.errors > 0 || st.lost
 			|| (prev != null && !prev.clean && (prev.peak || 0) > 0));
 		if (!leaving) {
@@ -375,7 +393,7 @@ body {
 }());
 		</script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":54327532,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":97506832,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
