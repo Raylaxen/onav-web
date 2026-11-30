@@ -138,6 +138,33 @@ body {
 	background-color: #7a4b58;
 }
 
+/* Debug readout, only added to the page when the URL carries ?mem=1. The web
+   build's hard crashes leave nothing in the console, so the memory numbers and
+   the last failure have to be visible on the device itself. */
+#onav-mem {
+	position: fixed;
+	top: 0;
+	left: 0;
+	padding: 0.35rem 0.5rem;
+	background: rgba(0, 0, 0, 0.55);
+	color: #8ef0b0;
+	font-family: ui-monospace, Menlo, Consolas, monospace;
+	font-size: 0.7rem;
+	line-height: 1.35;
+	white-space: pre;
+	pointer-events: none;
+	z-index: 9;
+	display: none;
+}
+
+#onav-mem.on {
+	display: block;
+}
+
+#onav-mem.bad {
+	color: #ff9a8a;
+}
+
 #status-hint {
 	position: fixed;
 	bottom: 18%;
@@ -174,8 +201,117 @@ body {
 			<div id="status-notice"></div>
 		</div>
 		<div id="status-line"></div>
+		<div id="onav-mem"></div>
 
 		<script src="index.js"></script>
+		<script>
+// ------------------------------------------------------------- memory watch --
+// `?mem=1` puts a live readout on the page: the wasm heap, its high-water mark,
+// and the last thing that went wrong. A hard crash here throws nothing — iOS
+// either kills the tab (jetsam) or the GPU process drops the WebGL context —
+// so neither shows up in a console that is attached from another machine.
+//
+// The heap is captured by wrapping the instantiation the engine performs: the
+// loader keeps its Module object closed, but the memory it exports does not
+// have to be.
+(function () {
+	const WATCH = /[?&]mem\b/.test(location.search);
+	const st = window.__onavMem = { mem: null, last: '', lost: false, errors: 0 };
+
+	function note(text) {
+		st.last = String(text).slice(0, 320);
+		st.errors += 1;
+		console.log('[onav] ' + st.last);
+	}
+
+	function keep(res) {
+		try {
+			const exp = res && (res.instance ? res.instance.exports : res.exports);
+			if (exp && exp.memory) {
+				st.mem = exp.memory;
+			}
+		} catch (e) {
+			// a module without an exported memory is not a Godot module
+		}
+		return res;
+	}
+
+	if (window.WebAssembly) {
+		const one = WebAssembly.instantiate;
+		const many = WebAssembly.instantiateStreaming;
+		if (one) {
+			WebAssembly.instantiate = function (src, imports) {
+				if (imports && imports.env && imports.env.memory) {
+					st.mem = imports.env.memory;
+				}
+				return one.call(this, src, imports).then(keep);
+			};
+		}
+		if (many) {
+			WebAssembly.instantiateStreaming = function (src, imports) {
+				if (imports && imports.env && imports.env.memory) {
+					st.mem = imports.env.memory;
+				}
+				return many.call(this, src, imports).then(keep);
+			};
+		}
+	}
+
+	window.addEventListener('error', function (e) {
+		note('error: ' + (e.message || e.error || 'unknown'));
+	});
+	window.addEventListener('unhandledrejection', function (e) {
+		note('promise: ' + ((e.reason && e.reason.message) || e.reason || 'unknown'));
+	});
+	// does not bubble, so it has to be caught on the way down
+	document.addEventListener('webglcontextlost', function () {
+		st.lost = true;
+		note('WebGL context lost');
+	}, true);
+
+	if (!WATCH) {
+		return;
+	}
+
+	const hud = document.getElementById('onav-mem');
+	hud.classList.add('on');
+	let peak = 0;
+	let tick = 0;
+
+	function mib(bytes) {
+		return (bytes / (1048576)).toFixed(1);
+	}
+
+	setInterval(function () {
+		tick += 1;
+		let heap = 0;
+		let max = 0;
+		try {
+			// The engine's own runtime holds the linear memory. Its HEAP views are
+			// replaced whenever it grows, so they are re-read here, never cached.
+			if (typeof engine !== 'undefined' && engine.rtenv && engine.rtenv.HEAPU8) {
+				heap = engine.rtenv.HEAPU8.length;
+			}
+			if (st.mem && st.mem.buffer) {
+				heap = heap || st.mem.buffer.byteLength;
+				max = st.mem.buffer.maximum || 0;
+			}
+		} catch (e) {
+			// buffer detached: the module is gone
+		}
+		if (heap > peak) {
+			peak = heap;
+		}
+		const js = (performance.memory && performance.memory.usedJSHeapSize) || 0;
+		hud.textContent = 'heap ' + mib(heap) + (max ? ' / ' + mib(max) : '') + ' MiB'
+			+ '\npeak ' + mib(peak) + ' MiB'
+			+ (js ? '\njs ' + mib(js) + ' MiB' : '')
+			+ '\nt+' + tick + 's  err ' + st.errors
+			+ (st.last ? '\n' + st.last : '');
+		hud.classList.toggle('bad', st.errors > 0 || st.lost);
+	}, 1000);
+}());
+		</script>
 		<script>
 const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":54327532,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
