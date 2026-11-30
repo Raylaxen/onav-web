@@ -278,6 +278,62 @@ body {
 	let peak = 0;
 	let tick = 0;
 
+	// Post-mortem. A tab that is killed for memory never gets to write anything
+	// on its way out, so the marker is written *while* it runs: the phase, the
+	// heap high-water mark and how many seconds it lasted. The next load reads
+	// it back. A session that ends without `clean` died.
+	const KEY = 'onav.last';
+	let prev = null;
+	try {
+		prev = JSON.parse(localStorage.getItem(KEY) || 'null');
+	} catch (e) {
+		prev = null;
+	}
+
+	function heapNow() {
+		try {
+			if (typeof engine !== 'undefined' && engine.rtenv && engine.rtenv.HEAPU8) {
+				return engine.rtenv.HEAPU8.length;
+			}
+		} catch (e) {
+			// module gone
+		}
+		return 0;
+	}
+
+	function phaseNow() {
+		if (typeof engine === 'undefined') {
+			return 'shell';
+		}
+		if (!engine.rtenv) {
+			return 'engine, no runtime';
+		}
+		return heapNow() > 0 ? 'running' : 'engine booting';
+	}
+
+	function saveMark(clean) {
+		try {
+			localStorage.setItem(KEY, JSON.stringify({
+				phase: phaseNow(), peak: peak, secs: tick, clean: !!clean,
+			}));
+		} catch (e) {
+			// private mode, or no storage: the readout just does not persist
+		}
+	}
+
+	// Once the page is on its way out nothing may overwrite the clean marker,
+	// or every ordinary exit would read as a death on the next load.
+	let leaving = false;
+	window.addEventListener('pagehide', function () {
+		leaving = true;
+		saveMark(true);
+	});
+	window.addEventListener('visibilitychange', function () {
+		if (document.visibilityState === 'hidden') {
+			saveMark(false);
+		}
+	});
+
 	function mib(bytes) {
 		return (bytes / (1048576)).toFixed(1);
 	}
@@ -307,8 +363,14 @@ body {
 			+ '\npeak ' + mib(peak) + ' MiB'
 			+ (js ? '\njs ' + mib(js) + ' MiB' : '')
 			+ '\nt+' + tick + 's  err ' + st.errors
-			+ (st.last ? '\n' + st.last : '');
-		hud.classList.toggle('bad', st.errors > 0 || st.lost);
+			+ (st.last ? '\n' + st.last : '')
+			+ (prev ? '\nprev ' + prev.phase + ' ' + mib((prev.peak || 0))
+				+ ' MiB t+' + (prev.secs || 0) + (prev.clean ? ' ok' : ' DIED') : '');
+		hud.classList.toggle('bad', st.errors > 0 || st.lost
+			|| (prev != null && !prev.clean && (prev.peak || 0) > 0));
+		if (!leaving) {
+			saveMark(false);
+		}
 	}, 1000);
 }());
 		</script>
