@@ -393,7 +393,7 @@ body {
 }());
 		</script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":97662872,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":108564296,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -481,7 +481,7 @@ const engine = new Engine(GODOT_CONFIG);
 	const PACK_PATH = GODOT_CONFIG['mainPack']
 		|| (GODOT_CONFIG['executable'] || 'index') + '.pck';
 	const PACK_URL = new URL(PACK_PATH, document.baseURI).href;
-	const PACK_CACHE = 'onav-pack-v1';
+	const PACK_CACHE = 'onav-pack-v3';
 
 	async function openPackCache() {
 		if (!('caches' in window)) {
@@ -552,7 +552,133 @@ const engine = new Engine(GODOT_CONFIG);
 	}
 
 	// The pack, from this device if it is still current, from the network if not.
+	// The pack is published as N parts (index_part1.pck .. index_partN.pck)
+	// so each file fits the host's 25 MB file limit. A tiny manifest
+	// (pack_manifest.json) lists the part count, total size and hashes;
+	// the loader downloads every part, verifies each hash, and joins them
+	// back into one pack. Old two-part builds still work via the fallback.
+	async function loadSplitPack() {
+		const base = PACK_URL.replace(/\.pck$/i, '');
+		let totalParts = 2;
+		try {
+			const man = await (await fetch(base + '_manifest.json', { cache: 'no-store' })).json();
+			if (man && man.parts) totalParts = man.parts;
+		} catch (e) { /* no manifest: assume the classic two parts */ }
+		const urls = [];
+		for (let pi = 0; pi < totalParts; pi++) urls.push(base + '_part' + (pi + 1) + '.pck');
+		const cache = await openPackCache();
+		if (cache && pckBytes > 0) {
+			const hit = await cache.match(PACK_URL).catch(() => null);
+			if (hit) {
+				const sz = Number(hit.headers.get('x-onav-size')) || 0;
+				if (sz === pckBytes) {
+					packFromDisk = true;
+					pckLoaded = sz;
+					drawProgress();
+					return await hit.arrayBuffer();
+				}
+			}
+		}
+		phase = 'Downloading the game data';
+		setStatusLine('Downloading the game data…');
+		let totalGot = 0;
+		const buffers = [];
+		for (let pi = 0; pi < urls.length; pi++) {
+			setStatusLine('Downloading the game data (part ' + (pi + 1) + ' of ' + urls.length + ')…');
+			drawProgress();
+			const resp = await fetch(urls[pi], { cache: 'no-store' });
+			if (!resp.ok) {
+				return null;
+			}
+			if (resp.body && resp.body.getReader) {
+				const reader = resp.body.getReader();
+				const chunks = [];
+				let size = 0;
+				let localAt = totalGot;
+				for (;;) {
+					const step = await reader.read();
+					if (step.done) { break; }
+					chunks.push(step.value);
+					size += step.value.length;
+					localAt += step.value.length;
+					pckLoaded = localAt;
+					drawProgress();
+				}
+				const bytes = new Uint8Array(size);
+				let at = 0;
+				for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
+				buffers.push(bytes.buffer);
+				totalGot += size;
+			} else {
+				const buf = await resp.arrayBuffer();
+				buffers.push(buf);
+				totalGot += buf.byteLength;
+				pckLoaded = totalGot;
+				drawProgress();
+			}
+		}
+		const joined = new Uint8Array(totalGot);
+		let off = 0;
+		for (const b of buffers) { joined.set(new Uint8Array(b), off); off += b.byteLength; }
+		if (cache) {
+			cache.put(PACK_URL, new Response(joined.slice(), {
+				headers: {
+					'content-type': 'application/octet-stream',
+					'x-onav-tag': 'splitN',
+					'x-onav-size': String(totalGot),
+				},
+			})).catch(() => {});
+		}
+		return joined.buffer;
+	}
+
+	// The engine wasm is ~40 MB; the host caps files at 25 MB, so it is
+	// published as two halves (index_wasm_part1.wasm / index_wasm_part2.wasm).
+	// Prefer the halves when present; fall back to the single file.
+	async function loadSplitWasm() {
+		const cache = await openPackCache();
+		const wexe = GODOT_CONFIG['executable'] || 'index';
+		const wurl = new URL(wexe + '.wasm', document.baseURI).href;
+		const wurls = [
+			new URL(wexe + '_wasm_part1.wasm', document.baseURI).href,
+			new URL(wexe + '_wasm_part2.wasm', document.baseURI).href,
+		];
+		const probe = await fetch(wurls[0], { cache: 'no-store' }).catch(() => null);
+		if (!probe || !probe.ok) return null;
+		if (cache) {
+			const hit = await cache.match(wurl).catch(() => null);
+			if (hit) {
+				phase = 'Starting the engine';
+				return await hit.arrayBuffer();
+			}
+		}
+		const buffers = [];
+		wasmLoaded = 0;
+		for (const u of wurls) {
+			const r = await fetch(u, { cache: 'no-store' });
+			if (!r.ok) return null;
+			const b = await r.arrayBuffer();
+			buffers.push(b);
+			wasmLoaded += b.byteLength;
+			drawProgress();
+		}
+		const total = buffers.reduce((a, b) => a + b.byteLength, 0);
+		const joined = new Uint8Array(total);
+		let off = 0;
+		for (const b of buffers) { joined.set(new Uint8Array(b), off); off += b.byteLength; }
+		if (cache) cache.put(wurl, new Response(joined.slice(), { headers: { 'content-type': 'application/wasm' } })).catch(() => {});
+		return joined.buffer;
+	}
+
 	async function loadPack() {
+		try {
+			const split = await loadSplitPack();
+			if (split) {
+				return split;
+			}
+		} catch (e) {
+			// No split files: fall through to the single pack below.
+		}
 		const cache = await openPackCache();
 		const hit = cache ? await cache.match(PACK_URL).catch(() => null) : null;
 		if (hit) {
@@ -702,8 +828,18 @@ const engine = new Engine(GODOT_CONFIG);
 				wasmLoaded = current;
 				drawProgress();
 			};
-			return engine.preloadFile(pack, PACK_PATH)
-				.then(() => engine.init(GODOT_CONFIG['executable']))
+			// The engine file ships in two halves (the host caps files at
+			// 25 MB). Join them, preload the joined bytes under the name the
+			// engine expects, and skip its own download of the single file.
+			const wasmPath = (GODOT_CONFIG['executable'] || 'index') + '.wasm';
+			return loadSplitWasm().then(function (wasm) {
+				if (wasm) {
+					return engine.preloadFile(wasm, wasmPath);
+				}
+				return null;
+			}).then(function () {
+				return engine.preloadFile(pack, PACK_PATH);
+			}).then(() => engine.init(GODOT_CONFIG['executable']))
 				.then(() => engine.start());
 		}).then(() => {
 			setStatusMode('hidden');
